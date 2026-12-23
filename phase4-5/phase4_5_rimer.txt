@@ -1,0 +1,242 @@
+"""Фазы 4–5: сравнение Монте-Карло и эвристическое ресурсное планирование.
+Запуск:  python phase4_5_rimer.py [phase4_5_source_model.xlsx] [результат.xlsx]
+Нужны:   numpy, openpyxl
+"""
+import sys, random
+import numpy as np
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+
+SRC = sys.argv[1] if len(sys.argv) > 1 else "phase4_5_source_model.xlsx"
+OUT = sys.argv[2] if len(sys.argv) > 2 else "rimer_results.xlsx"
+SEED, N_MC, N_RAND = 42, 200_000, 20_000
+
+# ---------- Исходные данные ----------
+wb = openpyxl.load_workbook(SRC, data_only=False)
+ws, hs = wb["Сетевой график"], wb["История и модели"]
+tasks = {}
+for r in range(2, 24):
+    i, name, o, m, p = (ws.cell(r, c).value for c in range(1, 6))
+    pred = ws.cell(r, 8).value
+    tasks[i] = dict(name=name, o=o, m=m, p=p, d=(o + 4*m + p) / 6,
+                    pred=[] if pred in (None, "—") else [x.strip() for x in pred.split(",")])
+IDS = list(tasks)
+NUM = {i: int(i[1:]) for i in IDS}
+done_hist = [hs.cell(r, 2).value for r in range(2, 14)]
+hour_hist = [hs.cell(r, 3).value for r in range(2, 14)]
+
+# ---------- Ресурсы: каждый участник = возобновляемый ресурс, запас 1 ----------
+PEOPLE = ["Галенин", "Ревин", "Ример", "Журавлев"]
+ROLE = {"Галенин": "Архитектор/Backend/БД/DevOps", "Ревин": "Frontend/UI, тестирование",
+        "Ример": "Алгоритмист", "Журавлев": "Аналитик/PM, документация"}
+BASE = {"Галенин": "P2 P3 P4 P5 P6 P7 P12 P13 P17 P18 P19 P21",
+        "Ревин": "P14 P15 P16 P20 P21", "Ример": "P8 P9 P10 P11", "Журавлев": "P1 P22"}
+def assignment(extra=()):
+    a = {i: [p for p in PEOPLE if i in BASE[p].split()] for i in IDS}
+    for task, person in extra:
+        a[task] = a[task] + [person]
+    return a
+
+# ---------- CPM ----------
+succ = {i: [j for j in IDS if i in tasks[j]["pred"]] for i in IDS}
+def topo():
+    order, seen = [], set()
+    while len(order) < len(IDS):
+        ready = [i for i in IDS if i not in seen and set(tasks[i]["pred"]) <= seen]
+        if not ready: raise ValueError("Цикл в зависимостях")
+        order += ready; seen |= set(ready)
+    return order
+def cpm(d):
+    es, ef, ls, lf = {}, {}, {}, {}
+    order = topo()
+    for i in order:
+        es[i] = max((ef[p] for p in tasks[i]["pred"]), default=0); ef[i] = es[i] + d[i]
+    T = max(ef.values())
+    for i in reversed(order):
+        lf[i] = min((ls[s] for s in succ[i]), default=T); ls[i] = lf[i] - d[i]
+    free = {i: min((es[s] for s in succ[i]), default=T) - ef[i] for i in IDS}
+    return es, ef, ls, lf, free, T
+
+# ---------- Эвристики (меньший ключ = выше приоритет) ----------
+def priority_keys(d, res):
+    es, ef, ls, lf, free, T = cpm(d)
+    n = {i: len(res[i]) for i in IDS}          # сумма r_jk
+    rnd = lambda x: round(x, 6)
+    return {
+        "SLK":    {i: rnd(ls[i]-es[i]) for i in IDS},
+        "FREE":   {i: rnd(free[i]) for i in IDS},
+        "LST":    {i: rnd(ls[i]) for i in IDS},
+        "LFT":    {i: rnd(lf[i]) for i in IDS},
+        "LSTLFT": {i: rnd(ls[i]+lf[i]) for i in IDS},
+        "GRPW":   {i: -rnd(d[i]+sum(d[s] for s in succ[i])) for i in IDS},
+        "LPT":    {i: -rnd(d[i]) for i in IDS},
+        "MIS":    {i: -len(succ[i]) for i in IDS},
+        "GRD":    {i: -rnd(d[i]*n[i]) for i in IDS},
+        "GRWC":   {i: -n[i] for i in IDS},
+        "GCRWC":  {i: -(n[i]+sum(n[s] for s in succ[i])) for i in IDS},
+        "ROT":    {i: -rnd(n[i]/d[i]) for i in IDS},   # все R_k = 1
+    }
+
+# ---------- Последовательный генератор расписаний (SGS) ----------
+def sgs(key, d, res):
+    busy = {p: [] for p in PEOPLE}; start, fin, order = {}, {}, []
+    while len(order) < len(IDS):
+        eligible = [i for i in IDS if i not in fin and all(p in fin for p in tasks[i]["pred"])]
+        j = min(eligible, key=lambda i: (key[i], NUM[i]))
+        t = max((fin[p] for p in tasks[j]["pred"]), default=0.0)
+        while True:   # самое раннее окно, когда свободны все нужные участники
+            clash = [e for p in res[j] for s, e in busy[p] if s < t+d[j]-1e-9 and e > t+1e-9]
+            if not clash: break
+            t = min(clash)
+        start[j], fin[j] = t, t+d[j]; order.append(j)
+        for p in res[j]: busy[p].append((t, t+d[j]))
+    return start, fin, order
+
+def check(start, fin, d, res):
+    for j in IDS:
+        assert abs(fin[j]-start[j]-d[j]) < 1e-6
+        assert all(start[j] >= fin[p]-1e-6 for p in tasks[j]["pred"]), f"предшествование {j}"
+    for p in PEOPLE:
+        iv = sorted((start[j], fin[j]) for j in IDS if p in res[j])
+        assert all(a[1] <= b[0]+1e-6 for a, b in zip(iv, iv[1:])), f"перегрузка {p}"
+
+def metrics(start, fin):
+    """Срок проекта, затем средний срок готовности задач (меньше = лучше)."""
+    return round(max(fin.values()), 4), round(sum(fin.values())/len(fin), 4)
+
+def run_all(d, res):
+    out = {}
+    for name, key in priority_keys(d, res).items():
+        s, f, o = sgs(key, d, res); check(s, f, d, res); out[name] = (s, f, o)
+    rng = random.Random(SEED); rand = []
+    for k in range(N_RAND):
+        key = {i: rng.random() for i in IDS}
+        s, f, o = sgs(key, d, res); check(s, f, d, res)
+        rand.append((metrics(s, f), k+1, s, f, o))
+    return out, rand
+
+# ---------- Монте-Карло ----------
+def monte_carlo(kind, rng, n=N_MC, W=60):
+    if kind == "tasks":
+        cum = rng.choice(done_hist, (n, W)).cumsum(1); target = np.full(n, len(IDS))
+    else:
+        cum = rng.choice(hour_hist, (n, W)).cumsum(1)
+        if kind == "hours":
+            target = sum(rng.triangular(t["o"], t["m"], t["p"], n) for t in tasks.values())
+        else:  # контрольный опыт: длительности зафиксированы на PERT
+            target = np.full(n, sum(t["d"] for t in tasks.values()))
+    assert (cum[:, -1] >= target).all()
+    return (cum < target[:, None]).sum(1) + 1
+
+def mc_stats(w):
+    return [float(w.mean()), float(np.median(w))] + [float(np.percentile(w, q)) for q in (80, 90, 95)] \
+           + [float((w <= k).mean()) for k in (11, 12, 13)]
+
+# ---------- Расчёт ----------
+d = {i: tasks[i]["d"] for i in IDS}
+res = assignment()
+heur, rand = run_all(d, res)
+best_rand = min(rand, key=lambda x: (x[0], x[1]))
+cands = {k: (metrics(v[0], v[1]), v) for k, v in heur.items()}
+cands[f"RANDOM №{best_rand[1]}"] = (best_rand[0], best_rand[2:])
+best_name = min(cands, key=lambda k: cands[k][0])
+BS, BF, BO = cands[best_name][1]
+es, ef, ls, lf, free, T = cpm(d)
+
+rng = np.random.default_rng(SEED)
+mc = {"Модель 1: задачи/неделю": mc_stats(monte_carlo("tasks", rng)),
+      "Модель 2: часы + O/M/P": mc_stats(monte_carlo("hours", rng)),
+      "Контроль: часы, длительности = PERT": mc_stats(monte_carlo("fixed", rng))}
+
+scen = []
+for label, extra, dur in [
+    ("Базовый", (), d),
+    ("P8 и P11 выполняют Ример + Галенин", (("P8","Галенин"), ("P11","Галенин")), d),
+    ("P22 выполняют Журавлев + Галенин", (("P22","Галенин"),), d),
+    ("P21 вдвоём за половину времени (8,5 ч)", (), {**d, "P21": d["P21"]/2}),
+]:
+    r = assignment(extra); h, rr = run_all(dur, r)
+    hm = min(metrics(v[0], v[1])[0] for v in h.values())
+    scen.append((label, cpm(dur)[5], hm, min(x[0][0] for x in rr)))
+
+# ---------- Excel ----------
+out = openpyxl.Workbook()
+HEAD = PatternFill("solid", fgColor="1F4E78")
+def sheet(title, header, rows, widths, fmt="0.00"):
+    s = out.create_sheet(title); s.append(header)
+    for row in rows: s.append(row)
+    for row in s.iter_rows():
+        for c in row:
+            c.font = Font(name="Arial", size=10, bold=c.row == 1, color="FFFFFF" if c.row == 1 else "000000")
+            c.alignment = Alignment(vertical="center", wrap_text=True)
+            if c.row == 1: c.fill = HEAD
+            elif isinstance(c.value, float) or (isinstance(c.value, str) and c.value.startswith("=")):
+                c.number_format = fmt
+    for k, w in enumerate(widths, 1): s.column_dimensions[get_column_letter(k)].width = w
+    s.freeze_panes = "B2"
+    return s
+out.remove(out.active)
+
+cmp_rows = []
+for k, (m, v) in cands.items():
+    cmp_rows.append([k, m[0], m[1], m[0]-T, "Выбрано" if k == best_name else "", ", ".join(v[2])])
+sheet("Сравнение", ["Правило", "Срок проекта, ч", "Средний срок готовности задач, ч",
+      "Сверх критического пути, ч", "Итог", "Порядок постановки задач"], cmp_rows, [18, 16, 20, 18, 11, 95])
+
+best_rows = []
+for r, i in enumerate(sorted(IDS, key=lambda i: (BS[i], NUM[i])), 2):
+    best_rows.append([i, tasks[i]["name"], " + ".join(res[i]), BS[i], f"=D{r}+G{r}", ls[i], d[i], f"=F{r}-D{r}"])
+sheet("Лучшее расписание", ["ID", "Задача", "Исполнитель", "Начало, ч", "Окончание, ч",
+      "Поздний старт CPM, ч", "Длительность, ч", "LST − начало, ч"], best_rows, [7, 42, 22, 12, 13, 18, 16, 16])
+
+g = sheet("Гант", ["ID", "Исполнитель"] + [f"{h}–{h+8}" for h in range(0, int(max(BF.values()))+8, 8)],
+          [[i, " + ".join(res[i])] for i in sorted(IDS, key=lambda i: (BS[i], NUM[i]))],
+          [7, 20] + [8]*40)
+for r in range(2, 24):
+    i = g.cell(r, 1).value
+    for c in range(3, g.max_column+1):
+        a = (c-3)*8
+        if BS[i] < a+8-1e-6 and BF[i] > a+1e-6: g.cell(r, c).fill = PatternFill("solid", fgColor="5B9BD5")
+g.cell(25, 1, "Колонка = 8-часовой интервал модельного времени; закрашена, если задача занимает хотя бы часть интервала.")
+
+var_rows = []
+for k, (m, v) in cands.items():
+    for i in IDS:
+        var_rows.append([k, i, " + ".join(res[i]), v[0][i], v[1][i]])
+sheet("Все варианты", ["Правило", "ID", "Исполнитель", "Начало, ч", "Окончание, ч"], var_rows, [18, 7, 22, 12, 13])
+
+keys = priority_keys(d, res)
+NEG = {"GRPW", "LPT", "MIS", "GRD", "GRWC", "GCRWC", "ROT"}
+sheet("Приоритеты", ["ID"] + list(keys), [[i] + [float(-keys[k][i] if k in NEG else keys[k][i]) for k in keys] for i in IDS],
+      [7] + [11]*12, "0.000")
+
+makes = [x[0][0] for x in rand]
+opt = sum(abs(m-T) < 1e-3 for m in makes)
+sheet("Случайные", ["Показатель", "Значение"], [
+    ["Число случайных списков приоритетов", N_RAND], ["seed", SEED],
+    ["Лучший срок, ч", min(makes)], ["Средний срок, ч", float(np.mean(makes))],
+    ["Худший срок, ч", max(makes)], ["Доля расписаний с лучшим возможным сроком", opt/N_RAND]], [46, 14])
+out["Случайные"]["B7"].number_format = "0.0%"
+
+m = sheet("Монте-Карло", ["Модель", "Среднее, нед.", "Медиана", "P80", "P90", "P95",
+          "P(≤11 нед.)", "P(≤12 нед.)", "P(≤13 нед.)"], [[k]+v for k, v in mc.items()], [38]+[13]*8)
+for r in m.iter_rows(min_row=2, min_col=7):
+    for c in r: c.number_format = "0.0%"
+
+sheet("Сценарии ресурсов", ["Сценарий", "Критический путь, ч", "Лучшая эвристика, ч", "Лучший случайный, ч"],
+      [list(s) for s in scen], [44, 20, 20, 20])
+sheet("Допущения", ["Участник", "Роль", "Задачи (базовый вариант)", "Запас"],
+      [[p, ROLE[p], " ".join(i for i in IDS if p in res[i]), 1] for p in PEOPLE], [14, 34, 60, 8])
+out.save(OUT)
+
+# ---------- Печать ----------
+print("T_CPM", T)
+for k, (mm, v) in cands.items(): print(f"{k:16s}", mm)
+print("BEST", best_name)
+for i in sorted(IDS, key=lambda i: BS[i]): print(i, res[i], round(BS[i],2), round(BF[i],2), round(ls[i]-BS[i],2))
+print("random", min(makes), np.mean(makes), max(makes), opt/N_RAND)
+for k, v in mc.items(): print(k, [round(x,4) for x in v])
+for s in scen: print(s)
+h = np.array(hour_hist); t = np.array(done_hist)
+print("CV", t.std()/t.mean(), h.std()/h.mean(), "tri mean", sum((x["o"]+x["m"]+x["p"])/3 for x in tasks.values()))
